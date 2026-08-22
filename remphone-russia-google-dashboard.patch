@@ -1,0 +1,920 @@
+From 568a76ec4df9494f09ba8bb7cee400f52d2b0e7a Mon Sep 17 00:00:00 2001
+From: Cursor Agent <cursoragent@cursor.com>
+Date: Sat, 22 Aug 2026 09:41:02 +0000
+Subject: [PATCH] Add Google movement to the owner dashboard.
+
+Collect Google organic visits from Metrika immediately, and wire Search Console plus GA4 when a service account is present. Playwright SERP stays a home-PC snapshot because cloud IPs hit a captcha.
+---
+ .env.dashboard.example            |  11 +
+ .github/workflows/dashboard.yml   |   6 +
+ dashboard/README.md               |  12 +-
+ dashboard/collect-google-serp.mjs | 121 ++++++++++
+ dashboard/collect.mjs             |  22 +-
+ dashboard/google.mjs              | 362 ++++++++++++++++++++++++++++++
+ dashboard/google.test.mjs         |  27 +++
+ dashboard/index.html              |  89 ++++++++
+ docs/cursor-project-memory.md     |   2 +-
+ seo/EXPERT_BRIEF.md               |   2 +-
+ seo/GOOGLE_DASHBOARD.md           |  48 ++++
+ seo/README.md                     |   1 +
+ seo/WEBMASTER_METRICA.md          |   1 +
+ 13 files changed, 697 insertions(+), 7 deletions(-)
+ create mode 100644 dashboard/collect-google-serp.mjs
+ create mode 100644 dashboard/google.mjs
+ create mode 100644 dashboard/google.test.mjs
+ create mode 100644 seo/GOOGLE_DASHBOARD.md
+
+diff --git a/.env.dashboard.example b/.env.dashboard.example
+index 3538e7f..6502e84 100644
+--- a/.env.dashboard.example
++++ b/.env.dashboard.example
+@@ -10,3 +10,14 @@ YANDEX_METRIKA_TOKEN=
+ # Bearer-секрет endpoint. Обязателен, если задан LEAD_STATS_URL: без секрета
+ # сборщик /stats не вызывает.
+ # LEAD_STATS_SECRET=
++
++# Google Search Console + GA4: JSON ключ service account (одной строкой).
++# Аккаунт добавить читателем в GSC (https://rem-phone.ru/) и в GA4 свойство Rem-phone.
++# GOOGLE_SA_JSON=
++# GOOGLE_SA_EMAIL=
++# GOOGLE_SA_PRIVATE_KEY=
++# GA4_PROPERTY_ID=
++# GSC_SITE_URL=https://rem-phone.ru/
++
++# Срез Google SERP через Playwright — только с домашнего ПК, не из GitHub Actions.
++# GOOGLE_SERP=1
+diff --git a/.github/workflows/dashboard.yml b/.github/workflows/dashboard.yml
+index d66d51d..63f887f 100644
+--- a/.github/workflows/dashboard.yml
++++ b/.github/workflows/dashboard.yml
+@@ -28,6 +28,11 @@ jobs:
+           YANDEX_WEBMASTER_TOKEN: ${{ secrets.YANDEX_WEBMASTER_TOKEN }}
+           LEAD_STATS_URL: https://rem-phone-relay.toolyrepair.workers.dev/stats
+           LEAD_STATS_SECRET: ${{ secrets.LEAD_STATS_SECRET }}
++          GOOGLE_SA_JSON: ${{ secrets.GOOGLE_SA_JSON }}
++          GOOGLE_SA_EMAIL: ${{ secrets.GOOGLE_SA_EMAIL }}
++          GOOGLE_SA_PRIVATE_KEY: ${{ secrets.GOOGLE_SA_PRIVATE_KEY }}
++          GA4_PROPERTY_ID: ${{ secrets.GA4_PROPERTY_ID }}
++          GSC_SITE_URL: https://rem-phone.ru/
+         run: node dashboard/collect.mjs
+ 
+       - name: Commit dashboard JSON
+@@ -71,6 +76,7 @@ jobs:
+           server: ${{ secrets.FTP_SERVER }}
+           username: ${{ secrets.FTP_USERNAME }}
+           password: ${{ secrets.FTP_PASSWORD }}
++          protocol: ftp
+           local-dir: ./dashboard/
+           server-dir: ${{ secrets.FTP_PATH }}dashboard/
+           timeout: 60000
+diff --git a/dashboard/README.md b/dashboard/README.md
+index c85b69b..258bc57 100644
+--- a/dashboard/README.md
++++ b/dashboard/README.md
+@@ -11,7 +11,7 @@ GitHub Action `dashboard.yml`: **08:30 и 16:30 Хабаровск** (cron `30 2
+ Порядок в джобе:
+ 
+ 1. `node seo/health-check.mjs --live` (ошибки live не валят джоб)
+-2. `node dashboard/collect.mjs` (Метрика / Вебмастер / опционально заявки бота)
++2. `node dashboard/collect.mjs` (Метрика / Вебмастер / Google / опционально заявки бота)
+ 3. коммит `dashboard/data.json` и `dashboard/health.json`
+ 4. FTP только папки `dashboard/` на REG.RU — иначе хостинг не узнает о коммите: push с `GITHUB_TOKEN` **не** запускает `deploy-reg-ru.yml`
+ 
+@@ -26,7 +26,11 @@ CI на пуше HTML — `.github/workflows/seo-health.yml` (локальный
+ | Pipeline | защищённый `LEAD_STATS_URL` | accepted / delivered / pending / failed, oldest pending; только агрегаты без PII |
+ | Конверсия | accepted Метрики / визиты за 7 дней | только подтверждённые заявки формы |
+ | Клики | цели `make-call`, `whatsapp`, `telegram`, `request-form-open` | если API молчит — «—», не ноль |
+-| Индекс Яндекса | Вебмастер `searchable_pages_count` | Google точного API нет |
++| Индекс Яндекса | Вебмастер `searchable_pages_count` | без токена — прошлое значение |
++| Визиты из Google | Метрика `lastSearchEngineName=Google` | тот же `YANDEX_METRIKA_TOKEN` |
++| Клики / показы / позиция | Search Console API | нужен service account в GSC |
++| Сессии GA4 | Analytics Data API | тот же SA + `GA4_PROPERTY_ID` |
++| Индекс Google | страницы с показами GSC или `site:` SERP | SERP только с домашнего ПК |
+ | Health | `health.json` | live URL из `seo/pages.json` + sitemap |
+ 
+ Цели Метрики уже есть. Новые имена (`contact-email-click` и т.п.) не создавать. Email в Метрике цели нет.
+@@ -44,6 +48,10 @@ CI на пуше HTML — `.github/workflows/seo-health.yml` (локальный
+ - `FTP_SERVER` / `FTP_USERNAME` / `FTP_PASSWORD` / `FTP_PATH` — те же, что для выгрузки сайта (`FTP_PATH` со слэшем, на ISPmanager: `www/rem-phone.ru/`). Выгрузка по **FTPS** (`ftps-legacy`, порт 21).
+ - `DASHBOARD_USER` / `DASHBOARD_PASSWORD` — вход на `/dashboard/` на хостинге
+ - `LEAD_STATS_SECRET` — Bearer-секрет защищённого Worker endpoint; URL уже задан в workflow, ответ без телефонов, имён, комментариев и других PII
++- `GOOGLE_SA_JSON` (или `GOOGLE_SA_EMAIL` + `GOOGLE_SA_PRIVATE_KEY`) — service account с доступом к Search Console и GA4
++- `GA4_PROPERTY_ID` — числовой ID свойства Rem-phone (не `G-53F13EFHZQ`)
++
++Как выдать доступ: [`seo/GOOGLE_DASHBOARD.md`](../seo/GOOGLE_DASHBOARD.md). Срез серпа: `GOOGLE_SERP=1 node dashboard/collect.mjs` на домашнем ПК (из облака Google ставит капчу).
+ 
+ OAuth: https://oauth.yandex.ru/client/new — приложение для API, затем
+ 
+diff --git a/dashboard/collect-google-serp.mjs b/dashboard/collect-google-serp.mjs
+new file mode 100644
+index 0000000..15d83b3
+--- /dev/null
++++ b/dashboard/collect-google-serp.mjs
+@@ -0,0 +1,121 @@
++#!/usr/bin/env node
++/**
++ * Срез Google SERP для своих URL. Запускать с домашнего ПК (не из CI):
++ *   GOOGLE_SERP=1 node dashboard/collect.mjs
++ *   node dashboard/collect-google-serp.mjs
++ *
++ * Облачные IP ловят капчу — это ожидаемо.
++ */
++import { chromium } from 'playwright';
++
++const QUERIES = [
++  'ремонт телефонов хабаровск',
++  'ремонт телефонов владивосток',
++  'ремонт телефонов комсомольск',
++  'замена экрана хабаровск',
++  'замена батареи хабаровск',
++  'ремонт телефонов',
++  'rem-phone.ru',
++];
++
++function parseCount(text) {
++  if (!text) return null;
++  const n = text.replace(/\u00a0/g, ' ').match(/([\d\s]+)\s/);
++  if (!n) return null;
++  const value = Number(n[1].replace(/\s/g, ''));
++  return Number.isFinite(value) ? value : null;
++}
++
++async function acceptConsent(page) {
++  const btn = page.locator('#L2AGLb, button:has-text("Принять все"), button:has-text("Accept all")');
++  if (await btn.count()) {
++    await btn.first().click({ timeout: 3000 }).catch(() => {});
++  }
++}
++
++async function isBlocked(page) {
++  const html = await page.content();
++  return /unusual traffic|не робот|captcha|recaptcha/i.test(html);
++}
++
++async function organicLinks(page) {
++  return page.evaluate(() => {
++    const out = [];
++    const seen = new Set();
++    for (const a of document.querySelectorAll('#search a[href], #rso a[href]')) {
++      let href = a.href || '';
++      if (href.startsWith('/url?')) {
++        try { href = new URL(href, location.origin).searchParams.get('q') || href; } catch { /* keep */ }
++      }
++      if (!/^https?:/i.test(href) || /google\./i.test(href) || /webcache/i.test(href)) continue;
++      const host = (() => { try { return new URL(href).hostname; } catch { return ''; } })();
++      if (!host || seen.has(href)) continue;
++      seen.add(href);
++      out.push({
++        url: href,
++        title: (a.innerText || '').trim().split('\n')[0].slice(0, 140),
++      });
++    }
++    return out;
++  });
++}
++
++async function search(page, query) {
++  const url = `https://www.google.com/search?q=${encodeURIComponent(query)}&hl=ru&gl=ru&pws=0&num=20&udm=14`;
++  await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 35000 });
++  await acceptConsent(page);
++  await page.waitForTimeout(800);
++  if (await isBlocked(page)) return { blocked: true, query };
++  const stats = await page.locator('#result-stats').textContent().catch(() => null);
++  const links = await organicLinks(page);
++  const ours = links
++    .map((item, i) => ({ ...item, position: i + 1 }))
++    .filter((item) => /rem-phone\.ru/i.test(item.url));
++  return {
++    query,
++    blocked: false,
++    stats: stats ? stats.replace(/\s+/g, ' ').trim() : null,
++    count: parseCount(stats),
++    position: ours[0]?.position ?? null,
++    url: ours[0]?.url ?? null,
++    title: ours[0]?.title ?? null,
++    hits: ours.slice(0, 8),
++  };
++}
++
++const browser = await chromium.launch({
++  channel: 'chrome',
++  headless: true,
++  args: ['--disable-blink-features=AutomationControlled'],
++});
++const page = await browser.newPage({
++  locale: 'ru-RU',
++  userAgent:
++    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36',
++});
++
++try {
++  const index = await search(page, 'site:rem-phone.ru');
++  const queries = [];
++  if (!index.blocked) {
++    for (const q of QUERIES) {
++      queries.push(await search(page, q));
++      await page.waitForTimeout(1200);
++    }
++  }
++  const result = {
++    updated_at: new Date().toISOString(),
++    source: 'playwright_serp',
++    blocked: Boolean(index.blocked),
++    indexed_approx: index.blocked ? null : (index.hits?.length || index.count),
++    site_count_text: index.stats || (index.blocked ? 'blocked' : null),
++    pages: index.hits || [],
++    queries: index.blocked
++      ? QUERIES.map((query) => ({ query, position: null, url: null, title: null, blocked: true }))
++      : queries,
++  };
++  process.stdout.write(JSON.stringify(result, null, 2) + '\n');
++  if (index.blocked) process.exitCode = 2;
++} finally {
++  await browser.close();
++}
+diff --git a/dashboard/collect.mjs b/dashboard/collect.mjs
+index abbd625..0491b06 100644
+--- a/dashboard/collect.mjs
++++ b/dashboard/collect.mjs
+@@ -8,6 +8,7 @@
+ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+ import { dirname, join } from 'node:path';
+ import { fileURLToPath } from 'node:url';
++import { fetchGoogleBlock } from './google.mjs';
+ 
+ const __dirname = dirname(fileURLToPath(import.meta.url));
+ const root = join(__dirname, '..');
+@@ -318,8 +319,9 @@ const data = {
+     yandex_indexed: prev.index?.yandex_indexed ?? null,
+     google_indexed: prev.index?.google_indexed ?? null,
+     google_indexed_approx: prev.index?.google_indexed_approx ?? null,
+-    note: prev.index?.note || 'Яндекс: searchable_pages_count. Google: точного API нет, оценка позже.',
++    note: prev.index?.note || 'Яндекс: searchable_pages_count. Google: GSC API или срез SERP.',
+   },
++  google: prev.google || null,
+   contacts: prev.contacts || emptyContacts(),
+   health: readHealth(prev.health),
+   series: prev.series || [],
+@@ -375,7 +377,7 @@ try {
+   const yandexIndexed = await fetchWebmasterIndex();
+   if (yandexIndexed != null) {
+     data.index.yandex_indexed = yandexIndexed;
+-    data.index.note = 'Яндекс — страницы в поиске (searchable_pages_count). Google: точного числа нет, оценка пока не подключена.';
++    data.index.note = 'Яндекс — страницы в поиске (searchable_pages_count). Google — GSC/SERP ниже.';
+   } else {
+     notes.push('Нет токена Вебмастера — индекс Яндекса не обновлён (нужен webmaster:hostinfo)');
+   }
+@@ -383,10 +385,24 @@ try {
+   notes.push(`Вебмастер: ${e.message}`);
+ }
+ 
++try {
++  data.google = await fetchGoogleBlock(prev.google, notes, { metrikaToken: token || '' });
++  if (data.google?.indexed_pages != null) data.index.google_indexed = data.google.indexed_pages;
++  const serpApprox = data.google?.serp?.indexed_approx;
++  if (serpApprox != null) data.index.google_indexed_approx = serpApprox;
++  if (data.google?.source) {
++    data.index.note =
++      'Яндекс — searchable_pages_count. Google: страницы с показами GSC и/или визиты из Метрики / SERP.';
++  }
++} catch (e) {
++  notes.push(`Google: ${e.message}`);
++}
++
+ data.conversion_visit_to_lead = pct(data.metrika_accepted.week, data.visits.week);
+ data.notes = notes;
+ 
+ writeFileSync(outPath, JSON.stringify(data, null, 2) + '\n', 'utf8');
+ const healthOk = data.health && data.health.ok ? 'ok' : (data.health ? `errors=${data.health.errors}` : 'no-health');
+-console.log(`Wrote ${outPath} source=${data.source} visits.week=${data.visits.week} metrika_accepted.week=${data.metrika_accepted.week} health=${healthOk}`);
++const gSrc = data.google && data.google.source ? data.google.source : 'no-google';
++console.log(`Wrote ${outPath} source=${data.source} visits.week=${data.visits.week} metrika_accepted.week=${data.metrika_accepted.week} google=${gSrc} health=${healthOk}`);
+ if (notes.length) notes.forEach((n) => console.log('  !', n));
+diff --git a/dashboard/google.mjs b/dashboard/google.mjs
+new file mode 100644
+index 0000000..b561fad
+--- /dev/null
++++ b/dashboard/google.mjs
+@@ -0,0 +1,362 @@
++/**
++ * Google-контур дашборда: Search Console + GA4 (service account) и опциональный SERP.
++ * Без секретов не падает — вызывающий код оставляет прошлые цифры.
++ */
++import { createSign } from 'node:crypto';
++import { spawn } from 'node:child_process';
++import { fileURLToPath } from 'node:url';
++import { dirname, join } from 'node:path';
++
++const __dirname = dirname(fileURLToPath(import.meta.url));
++const GSC_SITE = (process.env.GSC_SITE_URL || 'https://rem-phone.ru/').trim();
++const TOKEN_URL = 'https://oauth2.googleapis.com/token';
++const GSC_SCOPE = 'https://www.googleapis.com/auth/webmasters.readonly';
++const GA4_SCOPE = 'https://www.googleapis.com/auth/analytics.readonly';
++
++export function isoDate(d) {
++  return d.toISOString().slice(0, 10);
++}
++
++export function gscWindow(days, endLagDays = 3) {
++  const end = new Date();
++  end.setUTCDate(end.getUTCDate() - endLagDays);
++  const start = new Date(end);
++  start.setUTCDate(end.getUTCDate() - (days - 1));
++  return { startDate: isoDate(start), endDate: isoDate(end) };
++}
++
++function parseServiceAccount() {
++  const raw = (process.env.GOOGLE_SA_JSON || '').trim();
++  if (raw) {
++    try {
++      return JSON.parse(raw);
++    } catch {
++      throw new Error('GOOGLE_SA_JSON не JSON');
++    }
++  }
++  const email = (process.env.GOOGLE_SA_EMAIL || '').trim();
++  let key = (process.env.GOOGLE_SA_PRIVATE_KEY || '').trim();
++  if (!email || !key) return null;
++  key = key.replace(/\\n/g, '\n');
++  return { client_email: email, private_key: key };
++}
++
++function signJwt(email, privateKey, scopes) {
++  const now = Math.floor(Date.now() / 1000);
++  const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
++  const payload = Buffer.from(JSON.stringify({
++    iss: email,
++    scope: scopes.join(' '),
++    aud: TOKEN_URL,
++    iat: now,
++    exp: now + 3600,
++  })).toString('base64url');
++  const signer = createSign('RSA-SHA256');
++  signer.update(`${header}.${payload}`);
++  return `${header}.${payload}.${signer.sign(privateKey, 'base64url')}`;
++}
++
++async function googleAccessToken(sa, scopes) {
++  const jwt = signJwt(sa.client_email, sa.private_key, scopes);
++  const body = new URLSearchParams({
++    grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
++    assertion: jwt,
++  });
++  const res = await fetch(TOKEN_URL, {
++    method: 'POST',
++    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
++    body,
++  });
++  const json = await res.json().catch(() => ({}));
++  if (!res.ok || !json.access_token) {
++    throw new Error(`Google token ${res.status}: ${json.error_description || json.error || 'no access_token'}`);
++  }
++  return json.access_token;
++}
++
++async function gscQuery(token, payload) {
++  const site = encodeURIComponent(GSC_SITE);
++  const res = await fetch(`https://searchconsole.googleapis.com/webmasters/v3/sites/${site}/searchAnalytics/query`, {
++    method: 'POST',
++    headers: {
++      Authorization: `Bearer ${token}`,
++      'Content-Type': 'application/json',
++    },
++    body: JSON.stringify(payload),
++  });
++  const json = await res.json().catch(() => ({}));
++  if (!res.ok) {
++    throw new Error(`GSC ${res.status}: ${json.error?.message || JSON.stringify(json).slice(0, 200)}`);
++  }
++  return json;
++}
++
++function totalsFromRows(json) {
++  const rows = json.rows || [];
++  if (!rows.length) {
++    return { clicks: 0, impressions: 0, ctr: 0, position: null };
++  }
++  if (!json.rows[0].keys) {
++    const r = rows[0];
++    return {
++      clicks: r.clicks ?? 0,
++      impressions: r.impressions ?? 0,
++      ctr: r.ctr != null ? Math.round(r.ctr * 1000) / 10 : null,
++      position: r.position != null ? Math.round(r.position * 10) / 10 : null,
++    };
++  }
++  const clicks = rows.reduce((s, r) => s + (r.clicks || 0), 0);
++  const impressions = rows.reduce((s, r) => s + (r.impressions || 0), 0);
++  const posW = rows.reduce((s, r) => s + (r.position || 0) * (r.impressions || 0), 0);
++  return {
++    clicks,
++    impressions,
++    ctr: impressions ? Math.round((clicks / impressions) * 1000) / 10 : 0,
++    position: impressions ? Math.round((posW / impressions) * 10) / 10 : null,
++  };
++}
++
++export async function fetchGsc(token) {
++  const week = gscWindow(7);
++  const month = gscWindow(28);
++  const [weekTot, monthTot, pages, queries, series] = await Promise.all([
++    gscQuery(token, { ...week, rowLimit: 1 }),
++    gscQuery(token, { ...month, rowLimit: 1 }),
++    gscQuery(token, { ...month, dimensions: ['page'], rowLimit: 5000 }),
++    gscQuery(token, { ...week, dimensions: ['query'], rowLimit: 15 }),
++    gscQuery(token, { ...week, dimensions: ['date'], rowLimit: 16 }),
++  ]);
++  const w = totalsFromRows(weekTot);
++  const m = totalsFromRows(monthTot);
++  const pageRows = pages.rows || [];
++  return {
++    clicks: { day: null, week: w.clicks, month: m.clicks },
++    impressions: { day: null, week: w.impressions, month: m.impressions },
++    ctr: { week: w.ctr, month: m.ctr },
++    position: { week: w.position, month: m.position },
++    indexed_pages: pageRows.length,
++    top_queries: (queries.rows || []).map((r) => ({
++      query: r.keys?.[0] || '',
++      clicks: r.clicks ?? 0,
++      impressions: r.impressions ?? 0,
++      ctr: r.ctr != null ? Math.round(r.ctr * 1000) / 10 : null,
++      position: r.position != null ? Math.round(r.position * 10) / 10 : null,
++    })),
++    series: (series.rows || []).map((r) => ({
++      date: r.keys?.[0] || '',
++      clicks: r.clicks ?? 0,
++      impressions: r.impressions ?? 0,
++      position: r.position != null ? Math.round(r.position * 10) / 10 : null,
++    })),
++    window: { week, month },
++    site: GSC_SITE,
++  };
++}
++
++async function ga4Report(token, propertyId, dateRange) {
++  const res = await fetch(`https://analyticsdata.googleapis.com/v1beta/properties/${propertyId}:runReport`, {
++    method: 'POST',
++    headers: {
++      Authorization: `Bearer ${token}`,
++      'Content-Type': 'application/json',
++    },
++    body: JSON.stringify({
++      dateRanges: [dateRange],
++      metrics: [
++        { name: 'sessions' },
++        { name: 'eventCount' },
++      ],
++      dimensionFilter: {
++        filter: {
++          fieldName: 'eventName',
++          stringFilter: { value: 'request-form-submit', matchType: 'EXACT' },
++        },
++      },
++    }),
++  });
++  const submit = await res.json().catch(() => ({}));
++  const sessionsRes = await fetch(`https://analyticsdata.googleapis.com/v1beta/properties/${propertyId}:runReport`, {
++    method: 'POST',
++    headers: {
++      Authorization: `Bearer ${token}`,
++      'Content-Type': 'application/json',
++    },
++    body: JSON.stringify({
++      dateRanges: [dateRange],
++      metrics: [{ name: 'sessions' }, { name: 'screenPageViews' }],
++    }),
++  });
++  const sessions = await sessionsRes.json().catch(() => ({}));
++  if (!sessionsRes.ok) {
++    throw new Error(`GA4 ${sessionsRes.status}: ${sessions.error?.message || 'runReport failed'}`);
++  }
++  const sRow = sessions.rows?.[0]?.metricValues || [];
++  const cRow = res.ok ? (submit.rows?.[0]?.metricValues || []) : [];
++  return {
++    sessions: Number(sRow[0]?.value || 0),
++    pageviews: Number(sRow[1]?.value || 0),
++    conversions: res.ok ? Number(cRow[0]?.value || 0) : null,
++  };
++}
++
++export async function fetchGa4(token) {
++  const propertyId = (process.env.GA4_PROPERTY_ID || '').trim().replace(/^properties\//, '');
++  if (!propertyId) throw new Error('Нет GA4_PROPERTY_ID');
++  const [day, week, month] = await Promise.all([
++    ga4Report(token, propertyId, { startDate: 'today', endDate: 'today' }),
++    ga4Report(token, propertyId, { startDate: '7daysAgo', endDate: 'today' }),
++    ga4Report(token, propertyId, { startDate: '28daysAgo', endDate: 'today' }),
++  ]);
++  return {
++    property_id: propertyId,
++    sessions: { day: day.sessions, week: week.sessions, month: month.sessions },
++    pageviews: { day: day.pageviews, week: week.pageviews, month: month.pageviews },
++    conversions: { day: day.conversions, week: week.conversions, month: month.conversions },
++  };
++}
++
++export function emptyGoogle(prev) {
++  if (prev && typeof prev === 'object') {
++    return JSON.parse(JSON.stringify(prev));
++  }
++  return {
++    source: null,
++    updated_at: null,
++    clicks: { day: null, week: null, month: null },
++    impressions: { day: null, week: null, month: null },
++    ctr: { week: null, month: null },
++    position: { week: null, month: null },
++    sessions: { day: null, week: null, month: null },
++    conversions: { day: null, week: null, month: null },
++    top_queries: [],
++    series: [],
++    serp: null,
++    metrika_organic: null,
++  };
++}
++
++export async function fetchGoogleSerp() {
++  return await new Promise((resolve, reject) => {
++    const child = spawn(process.execPath, [join(__dirname, 'collect-google-serp.mjs')], {
++      stdio: ['ignore', 'pipe', 'pipe'],
++      env: process.env,
++    });
++    let out = '';
++    let err = '';
++    child.stdout.on('data', (c) => { out += c; });
++    child.stderr.on('data', (c) => { err += c; });
++    child.on('error', reject);
++    child.on('close', (code) => {
++      try {
++        resolve(JSON.parse(out));
++      } catch {
++        reject(new Error(err.trim() || `serp exit ${code}: ответ не JSON`));
++      }
++    });
++  });
++}
++
++const METRIKA_ID = 111453492;
++const GOAL_SUBMIT = 595078292;
++const METRIKA_API = 'https://api-metrika.yandex.net/stat/v1/data';
++
++async function metrikaSearchEngines(token, date1, date2) {
++  const q = new URLSearchParams({
++    ids: String(METRIKA_ID),
++    accuracy: 'full',
++    metrics: `ym:s:visits,ym:s:pageviews,ym:s:goal${GOAL_SUBMIT}reaches`,
++    dimensions: 'ym:s:lastSearchEngineName',
++    date1,
++    date2,
++    limit: '30',
++  });
++  const res = await fetch(`${METRIKA_API}?${q}`, {
++    headers: { Authorization: `OAuth ${token}`, Accept: 'application/json' },
++  });
++  const json = await res.json().catch(() => ({}));
++  if (!res.ok) throw new Error(`Metrika Google ${res.status}: ${json.message || json.error || 'fail'}`);
++  const rows = json.data || [];
++  const hit = rows.find((row) => /google/i.test(row.dimensions?.[0]?.name || row.dimensions?.[0] || ''));
++  const m = (hit?.metrics || []).map(Number);
++  return {
++    visits: m[0] ?? 0,
++    pageviews: m[1] ?? 0,
++    leads: m[2] ?? 0,
++  };
++}
++
++export async function fetchMetrikaGoogle(token) {
++  const [day, week, month] = await Promise.all([
++    metrikaSearchEngines(token, 'today', 'today'),
++    metrikaSearchEngines(token, '6daysAgo', 'today'),
++    metrikaSearchEngines(token, '29daysAgo', 'today'),
++  ]);
++  return {
++    day,
++    week,
++    month,
++    source: 'metrika_lastSearchEngineName',
++  };
++}
++
++export async function fetchGoogleBlock(prev, notes, { metrikaToken } = {}) {
++  const google = emptyGoogle(prev);
++  const sa = parseServiceAccount();
++  const parts = [];
++
++  if (metrikaToken) {
++    try {
++      google.metrika_organic = await fetchMetrikaGoogle(metrikaToken);
++      parts.push('metrika_google');
++    } catch (e) {
++      notes.push(`Google из Метрики: ${e.message}`);
++    }
++  }
++
++  if (sa) {
++    try {
++      const gscToken = await googleAccessToken(sa, [GSC_SCOPE]);
++      const gsc = await fetchGsc(gscToken);
++      google.clicks = gsc.clicks;
++      google.impressions = gsc.impressions;
++      google.ctr = gsc.ctr;
++      google.position = gsc.position;
++      google.top_queries = gsc.top_queries;
++      google.series = gsc.series;
++      google.indexed_pages = gsc.indexed_pages;
++      google.window = gsc.window;
++      google.site = gsc.site;
++      parts.push('gsc');
++    } catch (e) {
++      notes.push(`GSC: ${e.message}`);
++    }
++    try {
++      const gaToken = await googleAccessToken(sa, [GA4_SCOPE]);
++      const ga4 = await fetchGa4(gaToken);
++      google.sessions = ga4.sessions;
++      google.pageviews = ga4.pageviews;
++      google.conversions = ga4.conversions;
++      google.property_id = ga4.property_id;
++      parts.push('ga4');
++    } catch (e) {
++      notes.push(`GA4: ${e.message}`);
++    }
++  } else {
++    notes.push('Нет GOOGLE_SA_JSON / GOOGLE_SA_EMAIL — кабинет GSC/GA4 не читаем, только прошлый срез или SERP');
++  }
++
++  if ((process.env.GOOGLE_SERP || '').trim() === '1') {
++    try {
++      google.serp = await fetchGoogleSerp();
++      parts.push('serp');
++    } catch (e) {
++      notes.push(`Google SERP: ${e.message}`);
++    }
++  }
++
++  if (parts.length) {
++    google.source = parts.join('+');
++    google.updated_at = new Date().toISOString();
++  }
++  return google;
++}
+diff --git a/dashboard/google.test.mjs b/dashboard/google.test.mjs
+new file mode 100644
+index 0000000..4b73418
+--- /dev/null
++++ b/dashboard/google.test.mjs
+@@ -0,0 +1,27 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { emptyGoogle, gscWindow, isoDate } from './google.mjs';
++
++test('gscWindow ends 3 days ago and spans the requested days', () => {
++  const w = gscWindow(7, 3);
++  const end = new Date(w.endDate + 'T00:00:00Z');
++  const start = new Date(w.startDate + 'T00:00:00Z');
++  const lag = Math.round((Date.now() - end.getTime()) / 86400000);
++  const span = Math.round((end.getTime() - start.getTime()) / 86400000);
++  assert.ok(lag >= 2 && lag <= 4, `lag=${lag}`);
++  assert.equal(span, 6);
++  assert.match(w.startDate, /^\d{4}-\d{2}-\d{2}$/);
++  assert.equal(isoDate(new Date('2026-08-01T12:00:00Z')), '2026-08-01');
++});
++
++test('emptyGoogle clones previous data and starts empty without it', () => {
++  const blank = emptyGoogle(null);
++  assert.equal(blank.source, null);
++  assert.equal(blank.clicks.week, null);
++  const prev = { source: 'gsc', clicks: { week: 4 }, top_queries: [{ query: 'x' }] };
++  const next = emptyGoogle(prev);
++  next.clicks.week = 9;
++  assert.equal(prev.clicks.week, 4);
++  assert.equal(next.source, 'gsc');
++  assert.equal(next.top_queries[0].query, 'x');
++});
+diff --git a/dashboard/index.html b/dashboard/index.html
+index 5e92194..dc1a15a 100644
+--- a/dashboard/index.html
++++ b/dashboard/index.html
+@@ -81,6 +81,9 @@
+     .pipeline .value { font-size: 26px; }
+     .pipeline .oldest { grid-column: span 2; }
+     ul.notes { margin-top: 8px; padding-left: 18px; }
++    .gtable { width: 100%; border-collapse: collapse; font-size: 13px; }
++    .gtable th, .gtable td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line); }
++    .gtable th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; }
+     @media (max-width: 520px) {
+       .pipeline .oldest { grid-column: span 1; }
+     }
+@@ -128,6 +131,51 @@
+         <div class="value" id="idx-ya">—</div>
+         <div class="hint" id="idx-h">нужен токен Вебмастера</div>
+       </div>
++      <div class="card">
++        <div class="label">Google индекс</div>
++        <div class="value" id="idx-go">—</div>
++        <div class="hint" id="idx-go-h">GSC страницы с показами или site:</div>
++      </div>
++    </div>
++
++    <h2>Google</h2>
++    <p class="sub" style="margin-bottom:12px">Как двигается сайт в Google: визиты из Метрики, клики/показы Search Console, срез серпа с домашнего ПК.</p>
++    <div class="pipeline">
++      <div class="card">
++        <div class="label">Визиты из Google</div>
++        <div class="value" id="g-visits">—</div>
++        <div class="hint" id="g-visits-h">Метрика, lastSearchEngine = Google</div>
++      </div>
++      <div class="card">
++        <div class="label">Клики GSC (7 дней)</div>
++        <div class="value" id="g-clicks">—</div>
++        <div class="hint" id="g-clicks-h">нужен service account</div>
++      </div>
++      <div class="card">
++        <div class="label">Показы GSC (7 дней)</div>
++        <div class="value" id="g-impr">—</div>
++        <div class="hint" id="g-impr-h"></div>
++      </div>
++      <div class="card">
++        <div class="label">Средняя позиция</div>
++        <div class="value" id="g-pos">—</div>
++        <div class="hint" id="g-pos-h">Search Console, лаг ~3 дня</div>
++      </div>
++      <div class="card">
++        <div class="label">Сессии GA4 (7 дней)</div>
++        <div class="value" id="g-sess">—</div>
++        <div class="hint" id="g-sess-h">свойство G-53F13EFHZQ</div>
++      </div>
++    </div>
++    <h2>Запросы Google</h2>
++    <p class="sub" style="margin-bottom:12px" id="g-q-h">Топ GSC за 7 дней или позиции из SERP.</p>
++    <div class="card" style="overflow:auto">
++      <table class="gtable" id="g-table">
++        <thead>
++          <tr><th>Запрос</th><th>Поз.</th><th>Клики</th><th>Показы</th></tr>
++        </thead>
++        <tbody><tr><td colspan="4" class="hint">Нет данных Google</td></tr></tbody>
++      </table>
+     </div>
+ 
+     <h2>Lead pipeline</h2>
+@@ -202,6 +250,13 @@
+       if (v === null || v === undefined || v === '') return '—';
+       return String(v);
+     }
++    function esc(v) {
++      return String(v == null ? '—' : v)
++        .replace(/&/g, '&amp;')
++        .replace(/</g, '&lt;')
++        .replace(/>/g, '&gt;')
++        .replace(/"/g, '&quot;');
++    }
+     function conv(v) {
+       if (v === null || v === undefined) return '—';
+       return v + '%';
+@@ -233,6 +288,40 @@
+         document.getElementById('idx').textContent = fmt(d.index && d.index.sitemap_urls);
+         document.getElementById('idx-ya').textContent = fmt(d.index && d.index.yandex_indexed);
+         document.getElementById('idx-h').textContent = d.index && d.index.note ? d.index.note : '';
++        const gIdx = d.index && (d.index.google_indexed != null ? d.index.google_indexed : d.index.google_indexed_approx);
++        document.getElementById('idx-go').textContent = fmt(gIdx);
++        document.getElementById('idx-go-h').textContent =
++          d.index && d.index.google_indexed != null
++            ? 'страницы с показами в GSC'
++            : (d.index && d.index.google_indexed_approx != null ? 'оценка site: / SERP' : 'нет GSC и среза серпа');
++        const g = d.google || {};
++        const mo = g.metrika_organic || {};
++        document.getElementById('g-visits').textContent = fmt(mo.week && mo.week.visits);
++        document.getElementById('g-visits-h').textContent = mo.week
++          ? ('день ' + fmt(mo.day && mo.day.visits) + ' · 30д ' + fmt(mo.month && mo.month.visits) + (mo.week.leads != null ? ' · заявки 7д ' + fmt(mo.week.leads) : ''))
++          : 'Метрика, lastSearchEngine = Google';
++        document.getElementById('g-clicks').textContent = fmt(g.clicks && g.clicks.week);
++        document.getElementById('g-clicks-h').textContent = g.clicks && g.clicks.month != null ? 'месяц: ' + g.clicks.month : 'нужен service account в GSC';
++        document.getElementById('g-impr').textContent = fmt(g.impressions && g.impressions.week);
++        document.getElementById('g-impr-h').textContent = g.impressions && g.impressions.month != null ? 'месяц: ' + g.impressions.month : '';
++        document.getElementById('g-pos').textContent = fmt(g.position && g.position.week);
++        document.getElementById('g-pos-h').textContent = g.ctr && g.ctr.week != null ? 'CTR 7д: ' + g.ctr.week + '%' : 'Search Console, лаг ~3 дня';
++        document.getElementById('g-sess').textContent = fmt(g.sessions && g.sessions.week);
++        document.getElementById('g-sess-h').textContent = g.sessions && g.sessions.month != null ? 'месяц: ' + g.sessions.month : 'свойство G-53F13EFHZQ';
++        const tb = document.querySelector('#g-table tbody');
++        const qRows = (g.top_queries && g.top_queries.length)
++          ? g.top_queries.map((q) => [q.query, q.position, q.clicks, q.impressions])
++          : ((g.serp && g.serp.queries) || []).map((q) => [q.query, q.position, '—', q.blocked ? 'капча' : '—']);
++        if (tb) {
++          if (!qRows.length) {
++            tb.innerHTML = '<tr><td colspan="4" class="hint">Нет данных Google</td></tr>';
++          } else {
++            tb.innerHTML = qRows.map((r) => '<tr><td>' + r.map((c) => esc(c == null ? '—' : c)).join('</td><td>') + '</td></tr>').join('');
++          }
++        }
++        document.getElementById('g-q-h').textContent = g.top_queries && g.top_queries.length
++          ? 'Топ запросов Search Console за 7 дней'
++          : (g.serp && g.serp.blocked ? 'SERP заблокирован капчей — снимите с домашнего ПК' : 'Топ GSC или позиции из SERP');
+         const c = (d.contacts && d.contacts.week) || {};
+         document.getElementById('c-call').textContent = fmt(c.call);
+         document.getElementById('c-wa').textContent = fmt(c.whatsapp);
+diff --git a/docs/cursor-project-memory.md b/docs/cursor-project-memory.md
+index 13ba83e..43bc902 100644
+--- a/docs/cursor-project-memory.md
++++ b/docs/cursor-project-memory.md
+@@ -9,7 +9,7 @@
+ 
+ Раздача: виртуальный хостинг REG.RU Host-0 (Apache за nginx, ISPmanager, IP `31.31.196.16`, корень `www/rem-phone.ru/`). DNS зона ns1/ns2.reg.ru: `A @` и `A www` → `31.31.196.16`. GitHub Pages не отключать (резерв). Выгрузка: `.github/workflows/deploy-reg-ru.yml` (`FTP_PATH`=`www/rem-phone.ru/`, обычный **FTP** — `ftps-legacy` с GitHub Actions даёт SSL wrong version number). HTTPS: Let’s Encrypt `rem-phone.ru_le1` (до 2026-11-15), имена `rem-phone.ru` и `www.rem-phone.ru`. HTTP→HTTPS в `.htaccess` только через `X-Forwarded-Proto =http` (не `%{HTTPS} off` — петля за nginx). www→apex на `https://`. Dotfiles и `.git` закрыты. Статика css/js/картинки/woff2 — кеш месяц; html/json без кеша. Заголовки: HSTS, CSP, nosniff, SAMEORIGIN, Referrer-Policy. Не публиковать на хостинг: `docs/`, `seo/` (внутренние данные), `.omniroute-src/`.
+ 
+-Дашборд: `/dashboard/` (noindex, HTTP Basic на хостинге: секреты `DASHBOARD_USER` / `DASHBOARD_PASSWORD`, файл `auth-config.php` не в git). Крон `dashboard.yml` — 08:30 и 16:30 Хабаровск: live `seo/health-check.mjs --live` → `dashboard/health.json`, сбор Метрики + опционально GA4/GSC → `dashboard/data.json`, коммит, FTP только папки `dashboard/` на REG.RU (тот же plain FTP). Push с `GITHUB_TOKEN` по-прежнему не запускает `deploy-reg-ru.yml`, поэтому FTP в том же джобе обязателен для живой страницы. Accepted Метрики хранится отдельно в `metrika_accepted`; блок `google` — сессии/заявки GA4 и `index.google_indexed` из GSC (см. `seo/GOOGLE_DASHBOARD.md`); защищённый `LEAD_STATS_URL` добавляет агрегаты доставки в `pipeline` (accepted/delivered/pending/failed, без PII), не подменяя Метрику. Клики звонка/WhatsApp/Telegram — отдельные цели, не конверсия. `seo-health.yml` — только CI на пуше HTML (локальный check, без коммита JSON).
++Дашборд: `/dashboard/` (noindex, HTTP Basic на хостинге: секреты `DASHBOARD_USER` / `DASHBOARD_PASSWORD`, файл `auth-config.php` не в git). Крон `dashboard.yml` — 08:30 и 16:30 Хабаровск: live `seo/health-check.mjs --live` → `dashboard/health.json`, сбор Метрики + Google (визиты из Метрики + опционально GA4/GSC) → `dashboard/data.json`, коммит, FTP только папки `dashboard/` на REG.RU (plain `ftp`). Push с `GITHUB_TOKEN` по-прежнему не запускает `deploy-reg-ru.yml`, поэтому FTP в том же джобе обязателен для живой страницы. Accepted Метрики хранится отдельно в `metrika_accepted`; блок `google` — визиты Google из Метрики, клики/показы/позиция GSC, сессии GA4, `index.google_indexed` (см. `seo/GOOGLE_DASHBOARD.md` и `dashboard/google.mjs`). SERP через Playwright (`GOOGLE_SERP=1`) только с домашнего ПК: облачные IP ловят капчу. Защищённый `LEAD_STATS_URL` добавляет агрегаты доставки в `pipeline` (accepted/delivered/pending/failed, без PII), не подменяя Метрику. Клики звонка/WhatsApp/Telegram — отдельные цели, не конверсия. `seo-health.yml` — только CI на пуше HTML (локальный check, без коммита JSON).
+ 
+ Скиллы агента: `.cursor/skills/` — свои `content-writer`, `direct-service-voice`, `yandex-local`; каталог: `find-skills`, `web-design-guidelines` (Vercel), `frontend-design` (Anthropic), `systematic-debugging` (obra), `workers-best-practices` (Cloudflare; **не менять** `config.js` `relayUrl`), `accessibility` (Addy Osmani). Поиск новых: `npx skills find "…"`. Next.js и programmatic-SEO не ставить. Бот — `remphone-bot` + Context7 (aiogram 3.x), ответы клиенту не из Cursor.
+ 
+diff --git a/seo/EXPERT_BRIEF.md b/seo/EXPERT_BRIEF.md
+index 71baceb..c67047d 100644
+--- a/seo/EXPERT_BRIEF.md
++++ b/seo/EXPERT_BRIEF.md
+@@ -81,7 +81,7 @@
+ | Клики в кабинете Вебмастера (переобход) | ручной переобход URL |
+ | Кабинет Яндекс Бизнес (склейка, фото, отзывы) | владелец |
+ | Точные позиции в серпе API | ручной серп / Вебмастер; агент может снять выборочно браузером |
+-| GA4 / GSC API | токена нет — только кабинет |
++| GA4 / GSC API | код готов (`dashboard/google.mjs`); нужен service account в секретах, см. `GOOGLE_DASHBOARD.md` |
+ | Wordstat >100 req/час | ждать час или резать список фраз |
+ | Ответы клиентам | только бот Worker `/draft`, не Cursor |
+ 
+diff --git a/seo/GOOGLE_DASHBOARD.md b/seo/GOOGLE_DASHBOARD.md
+new file mode 100644
+index 0000000..bdee89c
+--- /dev/null
++++ b/seo/GOOGLE_DASHBOARD.md
+@@ -0,0 +1,48 @@
++# Google в дашборде — rem-phone.ru
++
++Нужно видеть, как сайт двигается в Google: визиты, клики, показы, позиция, индекс.
++
++Счётчик GA4 уже на сайте: `G-53F13EFHZQ`. Второй не создавать.  
++Search Console уже подтверждён файлом `google1c0f82854377489e.html`.
++
++## Что пишет дашборд
++
++| Поле | Откуда | Когда появляется |
++|------|--------|------------------|
++| Визиты из Google | Яндекс.Метрика, `lastSearchEngineName=Google` | сразу, тот же `YANDEX_METRIKA_TOKEN` |
++| Клики / показы / CTR / позиция | Search Console API | после service account |
++| Страницы в Google | число URL с показами за 28 дней | после service account |
++| Сессии GA4 | Analytics Data API | SA + `GA4_PROPERTY_ID` |
++| Позиции по фразам | Playwright `site:` и ядро | только с домашнего ПК (`GOOGLE_SERP=1`) |
++
++Облачный агент и GitHub Actions **не** открывают google.com: там капча. Кабинет GSC без логина тоже закрыт. Поэтому ежедневные цифры — через API.
++
++## Подключить кабинет (один раз, с телефона тоже можно)
++
++1. [Google Cloud Console](https://console.cloud.google.com/) → проект (любой свой) → APIs → включить **Google Search Console API** и **Google Analytics Data API**.
++2. IAM → Service accounts → Create. Скачать JSON-ключ.
++3. Search Console → `https://rem-phone.ru/` → Настройки → Пользователи → добавить **email service account** с правом «Ограниченный» / Read.
++4. GA4 → Администратор → доступ к свойству Rem-phone → тот же email «Читатель». В URL свойства скопировать число после `p/` — это `GA4_PROPERTY_ID`.
++5. GitHub `remphone-russia` → Settings → Secrets:
++   - `GOOGLE_SA_JSON` — весь JSON одной строкой
++   - `GA4_PROPERTY_ID` — число
++6. Actions → **Dashboard stats** → Run workflow.
++
++Локально: те же поля в `.env.dashboard` (см. `.env.dashboard.example`).
++
++## Срез серпа с домашнего ПК
++
++```powershell
++cd C:\Users\PC\Desktop\remphone-russia
++$env:GOOGLE_SERP = "1"
++node dashboard/collect.mjs
++```
++
++Пишет `dashboard.data.json` → `google.serp` (позиции ядра и оценка `site:rem-phone.ru`).  
++Не включать `GOOGLE_SERP` в GitHub Actions.
++
++## Не делать
++
++- Второе свойство GA4 и второй счётчик Метрики.
++- Логины/пароли Google в репозиторий.
++- Накрутку серпа и массовый переобход чужими инструментами.
+diff --git a/seo/README.md b/seo/README.md
+index cc0a55a..da4cf1c 100644
+--- a/seo/README.md
++++ b/seo/README.md
+@@ -35,6 +35,7 @@ Workflow: `.github/workflows/seo-health.yml`
+ | `seo/CHECKLIST.md` | Чеклист релиза страницы |
+ | `seo/SEMANTICS.md` | Кластеры 3 городов и приоритет URL |
+ | `seo/WEBMASTER_METRICA.md` | Вебмастер / GSC / Метрика |
++| `seo/GOOGLE_DASHBOARD.md` | Google в дашборде: GSC, GA4, SERP |
+ | `seo/YANDEX_BUSINESS.md` | Карточка Яндекс Бизнес (зона = 3 города) |
+ | `seo/WEEKLY_REPORT.md` | Шаблон недельного отчёта |
+ | `seo/WORDSTAT.md` | Wordstat API: ключи и запуск сбора частот |
+diff --git a/seo/WEBMASTER_METRICA.md b/seo/WEBMASTER_METRICA.md
+index 44414e4..70922aa 100644
+--- a/seo/WEBMASTER_METRICA.md
++++ b/seo/WEBMASTER_METRICA.md
+@@ -18,6 +18,7 @@
+ 1. https://search.google.com/search-console → ресурс `rem-phone.ru`
+ 2. Sitemaps → `https://rem-phone.ru/sitemap.xml`
+ 3. Проверка URL для главной и новых посадочных
++4. Цифры в дашборде: [`GOOGLE_DASHBOARD.md`](GOOGLE_DASHBOARD.md) (GSC API + визиты Google из Метрики)
+ 
+ ## Яндекс.Метрика
+ 
+-- 
+2.43.0
+
