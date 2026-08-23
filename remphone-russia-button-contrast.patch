@@ -1,0 +1,125 @@
+From 47f96065afc89e0299fbddbebf07a1a4e28fc329 Mon Sep 17 00:00:00 2001
+From: Cursor Agent <agent@cursor>
+Date: Sun, 23 Aug 2026 23:20:05 +0000
+Subject: [PATCH] fix: readable contrast on mobile menu and sticky bar buttons
+
+Dark theme remapped --surface-muted to near-navy while button
+text stayed --brand-navy, so phone/Telegram/WhatsApp and the 3D
+calculator control disappeared. Header drawer CTA also lost to
+.header .nav a and rendered navy-on-red.
+---
+ index.html |  2 +-
+ styles.css | 40 +++++++++++++++++++++++++++++++++-------
+ 2 files changed, 34 insertions(+), 8 deletions(-)
+
+diff --git a/index.html b/index.html
+index 8f386a0..1d7b412 100644
+--- a/index.html
++++ b/index.html
+@@ -15,7 +15,7 @@
+     <meta name="theme-color" content="#0B1F3A">
+     <meta name="color-scheme" content="light dark">
+     <link rel="apple-touch-icon" href="/assets/brand/apple-touch-icon.png">
+-    <link rel="stylesheet" href="styles.css?v=brands1">
++    <link rel="stylesheet" href="styles.css?v=btn-contrast1">
+     <link rel="stylesheet" href="animations.css">
+ 
+     <!-- Open Graph -->
+diff --git a/styles.css b/styles.css
+index 9280cee..bcffa12 100644
+--- a/styles.css
++++ b/styles.css
+@@ -4058,13 +4058,14 @@ textarea:focus-visible,
+         text-transform: uppercase;
+     }
+ 
+-    .nav-drawer-cta {
++    .header .nav .nav-drawer-cta {
+         display: flex;
+         align-items: center;
+         justify-content: center;
+         min-height: 52px;
+         margin-top: 18px;
+         padding: 14px 18px;
++        border: 0;
+         border-radius: var(--radius-sm);
+         color: #fff;
+         background: var(--brand-red);
+@@ -4073,6 +4074,11 @@ textarea:focus-visible,
+         text-decoration: none;
+     }
+ 
++    .header .nav .nav-drawer-feature {
++        color: #fff;
++        border-bottom: 0;
++    }
++
+     .header .nav a {
+         min-height: 52px;
+         padding: 14px 4px;
+@@ -4094,14 +4100,15 @@ textarea:focus-visible,
+         margin-top: 24px;
+     }
+ 
+-    .nav-mobile-contacts a {
++    .header .nav .nav-mobile-contacts a {
+         display: flex;
+         min-height: 48px;
+         align-items: center;
+         padding: 12px 14px;
++        border: 0;
+         border-radius: var(--radius-sm);
+-        color: var(--brand-navy);
+-        background: var(--surface-muted);
++        color: #0b1f3a;
++        background: #e8eef5;
+         font-weight: 700;
+         text-decoration: none;
+     }
+@@ -4147,7 +4154,8 @@ textarea:focus-visible,
+         justify-content: center;
+         gap: 7px;
+         border-radius: var(--radius-sm);
+-        color: var(--brand-navy);
++        color: #0b1f3a;
++        background: #e8eef5;
+         font-size: 13px;
+         font-weight: 700;
+         text-decoration: none;
+@@ -4164,8 +4172,8 @@ textarea:focus-visible,
+     }
+ 
+     .mobile-contact-3d {
+-        color: var(--brand-navy);
+-        background: var(--surface-muted);
++        color: #0b1f3a;
++        background: #dce6f2;
+     }
+ 
+     .sticky-mobile-bar,
+@@ -4839,4 +4847,22 @@ textarea:focus-visible,
+     .prose li {
+         color: var(--text-light);
+     }
++
++    .mobile-contact-bar {
++        background: rgba(17, 35, 61, 0.96);
++        border-top-color: rgba(255, 255, 255, 0.12);
++        box-shadow: 0 -8px 24px rgba(0, 0, 0, 0.35);
++        color-scheme: dark;
++    }
++
++    .mobile-contact-link,
++    .mobile-contact-3d {
++        color: #f3f7fc;
++        background: rgba(255, 255, 255, 0.12);
++    }
++
++    .mobile-contact-primary {
++        color: #fff;
++        background: var(--brand-red);
++    }
+ }
+-- 
+2.43.0
+
