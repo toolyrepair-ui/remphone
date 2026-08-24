@@ -1,37 +1,34 @@
 # Патч: читаемые кнопки в тёмной теме
 
-Живой код сайта — репозиторий `remphone-russia`. Этот репозиторий `remphone` в него не пушит, поэтому фикс лежит патчем.
+Живой сайт `rem-phone.ru` собирается из репозитория **remphone-russia**.
+Агент в `remphone` не может туда пушить (`cursor[bot]` → 403), поэтому фикс лежит патчем.
 
-Файл: `remphone-russia-button-contrast.patch`
+Файл: `remphone-russia-button-contrast.patch`  
+Готовые файлы для FTP: `site/styles.css`, `site/index.html`  
+Скрипт: `./deploy-ftp.sh` (нужны `FTP_SERVER` `FTP_USERNAME` `FTP_PASSWORD` `FTP_PATH`)
 
-## Что ломалось
+## Что чинит
 
-На телефоне в тёмной теме (iOS/Android «тёмный вид») нижние кнопки были почти чёрные, текст не читался:
+Нижняя кнопка «3D Калькулятор» и кнопки телефона / Telegram / WhatsApp в меню:
+тёмно-синий текст на тёмном фоне в тёмной теме телефона.
 
-- в меню: телефон, Telegram, WhatsApp — тёмно-синий текст на тёмном `--surface-muted`
-- «Оставить заявку» — тёмно-синий текст на красном (проигрыш специфичности `.header .nav a`)
-- в липкой панели: «3D Калькулятор» — тот же тёмный текст на тёмном фоне
+Патч:
 
-## Деплой на rem-phone.ru
+- светлый фон + тёмно-синий текст в светлой теме;
+- светлый текст на полупрозрачном фоне в тёмной теме;
+- «Оставить заявку» — белый на красном;
+- `styles.css?v=btn-contrast1` на всех HTML (сброс месячного кеша CSS).
 
-Выкладка идёт только из `remphone-russia`: push в `main` запускает `Deploy to reg.ru` (FTP на REG.RU).  
-Из репозитория `remphone` пуша в `remphone-russia` нет — этот агент сайт сам не выкладывает.
+## Как выложить (один из вариантов)
 
-Патч проверен на текущем `main` (`ef4d902`, 24.08.2026).
-
-На машине, где есть push в `remphone-russia`:
+1. Cloud Agent **в remphone-russia**: «примени патч из remphone PR #2 и запушь в main».
+2. Локально с правом push в remphone-russia:
 
 ```bash
 cd remphone-russia
-git checkout main
 git pull origin main
-git checkout -b cursor/fix-dark-buttons-243f
-git am /path/to/remphone-russia-button-contrast.patch
-git push -u origin cursor/fix-dark-buttons-243f
-# после ревью:
-git checkout main && git merge --ff-only cursor/fix-dark-buttons-243f && git push origin main
+git am remphone-russia-button-contrast.patch
+git push origin HEAD:main
 ```
 
-Либо открыть Cloud Agent **в репозитории remphone-russia** и дать ему этот патч — у того агента будет право пушить, и FTP-деплой стартует сам.
-
-После выкладки сбросить кеш CSS: в остальных HTML, где ещё старый `styles.css?v=…`, поставить `v=btn-contrast1` (в `index.html` патч уже ставит).
+Push в `main` сам запускает FTP-workflow `Deploy to reg.ru`.
