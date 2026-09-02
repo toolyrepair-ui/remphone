@@ -1,0 +1,17 @@
+{
+  "name": "remphone",
+  "install": "python3 --version",
+  "terminals": [
+    {
+      "name": "static-server",
+      "command": "DIR=site; [ -d \"$DIR\" ] || DIR=.; echo \"Serving $DIR on http://0.0.0.0:8000\"; cd \"$DIR\" && exec python3 -m http.server 8000 --bind 0.0.0.0",
+      "description": "Static preview server for the remphone site. Serves ./site when present (feature branches), otherwise the repo root, on port 8000."
+    }
+  ],
+  "ports": [
+    {
+      "name": "static-server",
+      "port": 8000
+    }
+  ]
+}
