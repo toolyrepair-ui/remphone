@@ -1,0 +1,14 @@
+User-agent: *
+Allow: /
+
+Disallow: /api/
+Disallow: /temp/
+Disallow: /backup/
+Disallow: /docs/
+Disallow: /seo/
+Disallow: /dashboard/
+Disallow: /*.json$
+Disallow: /.github/
+
+Host: https://rem-phone.ru
+Sitemap: https://rem-phone.ru/sitemap.xml
